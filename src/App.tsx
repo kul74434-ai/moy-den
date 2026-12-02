@@ -1,14 +1,28 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronLeft, Moon, MoreHorizontal, Plus, Sun, Volume2, VolumeX } from 'lucide-react';
+import {
+  BarChart3,
+  CalendarCheck2,
+  ChevronLeft,
+  Inbox,
+  Moon,
+  MoreHorizontal,
+  Plus,
+  Sun,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
 import { AddTaskModal } from './components/AddTaskModal';
 import { CalendarCard, DaySummary } from './components/CalendarCard';
 import { ConfettiBurst } from './components/ConfettiBurst';
 import { DayHeader } from './components/DayHeader';
 import { HabitList } from './components/HabitList';
 import { HabitManagerModal } from './components/HabitManagerModal';
+import { InboxView } from './components/InboxView';
+import { MoodCheckIn } from './components/MoodCheckIn';
 import { SettingsModal } from './components/SettingsModal';
+import { StatsView } from './components/StatsView';
 import { TaskList } from './components/TaskList';
-import { AppSettings, AppState, DayRecord, Habit } from './types';
+import { AppSettings, AppState, AppTab, DayRecord, Habit } from './types';
 import { addDays, getTodayKey, getWeekDays } from './utils/dates';
 import {
   playCheckSound,
@@ -20,6 +34,8 @@ import {
   createEmptyDay,
   exportStateToFile,
   isHabitDoneOnDay,
+  isHabitScheduledOnDate,
+  isHabitSkippedOnDay,
   loadState,
   saveState,
   validateImportedState,
@@ -27,6 +43,7 @@ import {
 
 export function App() {
   const [state, setState] = useState<AppState>(() => loadState());
+  const [activeTab, setActiveTab] = useState<AppTab>('today');
   const [selectedDate, setSelectedDate] = useState<string>(() => getTodayKey());
   const [viewAnchorDate, setViewAnchorDate] = useState<string>(() => getTodayKey());
   const [calendarMode, setCalendarMode] = useState<'week' | 'month'>('week');
@@ -99,7 +116,11 @@ export function App() {
     const elapsed = Math.max(0, Math.floor((nowMs - active.startedAt) / 1000));
     const goalKey = `${active.dateKey}:${habit.id}`;
 
-    if (saved < minSeconds && saved + elapsed >= minSeconds && announcedTimerGoalRef.current !== goalKey) {
+    if (
+      saved < minSeconds &&
+      saved + elapsed >= minSeconds &&
+      announcedTimerGoalRef.current !== goalKey
+    ) {
       announcedTimerGoalRef.current = goalKey;
       playTimerGoalSound(state.settings.soundEnabled);
       setConfettiKey((k) => k + 1);
@@ -109,15 +130,18 @@ export function App() {
 
   const currentDay: DayRecord = state.days[selectedDate] ?? createEmptyDay();
 
-  // Compute day totals for header
+  // Compute day totals for header (respecting schedule + rest days)
   const { completedCount, totalCount } = useMemo(() => {
-    const doneHabits = state.habits.filter((h) =>
+    const activeHabitsToday = state.habits.filter(
+      (h) => isHabitScheduledOnDate(h, selectedDate) && !isHabitSkippedOnDay(h, currentDay),
+    );
+    const doneHabits = activeHabitsToday.filter((h) =>
       isHabitDoneOnDay(h, currentDay, getRunningSecondsFor(selectedDate, h.id)),
     ).length;
     const doneTasks = currentDay.tasks.filter((t) => t.done).length;
     return {
       completedCount: doneHabits + doneTasks,
-      totalCount: state.habits.length + currentDay.tasks.length,
+      totalCount: activeHabitsToday.length + currentDay.tasks.length,
     };
   }, [state.habits, currentDay, selectedDate, getRunningSecondsFor]);
 
@@ -158,12 +182,15 @@ export function App() {
         return { hasProgress: false, isComplete: false, hasDot: false };
       }
 
-      const doneHabits = state.habits.filter((h) =>
+      const activeHabits = state.habits.filter(
+        (h) => isHabitScheduledOnDate(h, dateKey) && !isHabitSkippedOnDay(h, day),
+      );
+      const doneHabits = activeHabits.filter((h) =>
         isHabitDoneOnDay(h, day, getRunningSecondsFor(dateKey, h.id)),
       ).length;
       const tasks = day?.tasks ?? [];
       const doneTasks = tasks.filter((t) => t.done).length;
-      const total = state.habits.length + tasks.length;
+      const total = activeHabits.length + tasks.length;
       const done = doneHabits + doneTasks;
 
       const weeklyHabit = state.habits.find((h) => h.id === state.settings.weeklyGoal.habitId);
@@ -188,12 +215,22 @@ export function App() {
     return yDay.tasks.filter((t) => !t.done).length;
   }, [state.days, yesterdayKey]);
 
+  const openInboxCount = useMemo(
+    () => state.inboxTasks.filter((t) => !t.done).length,
+    [state.inboxTasks],
+  );
+
   const handleSelectDate = (dateKey: string) => {
     setSelectedDate(dateKey);
     setViewAnchorDate(dateKey);
   };
 
-  // Helper to commit any currently running timer into state.days
+  const handleJumpToDateFromStats = (dateKey: string) => {
+    setSelectedDate(dateKey);
+    setViewAnchorDate(dateKey);
+    setActiveTab('today');
+  };
+
   const commitActiveTimer = (prev: AppState, now: number): AppState => {
     const active = prev.activeTimer;
     if (!active) return prev;
@@ -238,6 +275,61 @@ export function App() {
         },
       };
     });
+  };
+
+  const handleAdjustCounter = (habitId: string, delta: number) => {
+    const habit = state.habits.find((h) => h.id === habitId);
+    const target = Math.max(1, habit?.targetCount ?? 8);
+    const current = currentDay.habitCounts[habitId] ?? 0;
+    const next = Math.max(0, current + delta);
+
+    if (current < target && next >= target) {
+      playTimerGoalSound(state.settings.soundEnabled);
+      showToast(`Цель «${habit?.title ?? 'Привычка'}» выполнена! ✨`);
+    } else if (delta > 0) {
+      playCheckSound(state.settings.soundEnabled);
+    }
+
+    setState((prev) => {
+      const day = prev.days[selectedDate] ?? createEmptyDay();
+      return {
+        ...prev,
+        days: {
+          ...prev.days,
+          [selectedDate]: {
+            ...day,
+            habitCounts: {
+              ...day.habitCounts,
+              [habitId]: next,
+            },
+          },
+        },
+      };
+    });
+  };
+
+  const handleToggleSkip = (habitId: string) => {
+    const wasSkipped = Boolean(currentDay.skippedHabits[habitId]);
+    setState((prev) => {
+      const isRunningThis =
+        prev.activeTimer?.dateKey === selectedDate && prev.activeTimer?.habitId === habitId;
+      const day = prev.days[selectedDate] ?? createEmptyDay();
+      return {
+        ...prev,
+        activeTimer: isRunningThis ? null : prev.activeTimer,
+        days: {
+          ...prev.days,
+          [selectedDate]: {
+            ...day,
+            skippedHabits: {
+              ...day.skippedHabits,
+              [habitId]: !wasSkipped,
+            },
+          },
+        },
+      };
+    });
+    showToast(wasSkipped ? 'Привычка возвращена в план' : 'Отмечен день отдыха — без штрафа ☕');
   };
 
   const handleToggleTimer = (habitId: string) => {
@@ -320,7 +412,23 @@ export function App() {
     showToast('Таймер сброшен');
   };
 
-  const handleAddTask = (title: string, targetDate: string) => {
+  const handleAddTask = (title: string, targetDate: string | null) => {
+    const newTask = {
+      id: `task-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      title,
+      done: false,
+      createdAt: Date.now(),
+    };
+
+    if (targetDate === null) {
+      setState((prev) => ({
+        ...prev,
+        inboxTasks: [newTask, ...prev.inboxTasks],
+      }));
+      showToast('Сохранено во «Входящие»');
+      return;
+    }
+
     setState((prev) => {
       const day = prev.days[targetDate] ?? createEmptyDay();
       return {
@@ -329,15 +437,7 @@ export function App() {
           ...prev.days,
           [targetDate]: {
             ...day,
-            tasks: [
-              ...day.tasks,
-              {
-                id: `task-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-                title,
-                done: false,
-                createdAt: Date.now(),
-              },
-            ],
+            tasks: [...day.tasks, newTask],
           },
         },
       };
@@ -347,6 +447,7 @@ export function App() {
       setSelectedDate(targetDate);
       setViewAnchorDate(targetDate);
     }
+    setActiveTab('today');
     showToast('Задача добавлена');
   };
 
@@ -381,6 +482,79 @@ export function App() {
           [selectedDate]: {
             ...day,
             tasks: day.tasks.filter((t) => t.id !== taskId),
+          },
+        },
+      };
+    });
+  };
+
+  const handleToggleInboxTask = (taskId: string) => {
+    const task = state.inboxTasks.find((t) => t.id === taskId);
+    if (task && !task.done) {
+      playCheckSound(state.settings.soundEnabled);
+    }
+    setState((prev) => ({
+      ...prev,
+      inboxTasks: prev.inboxTasks.map((t) => (t.id === taskId ? { ...t, done: !t.done } : t)),
+    }));
+  };
+
+  const handleDeleteInboxTask = (taskId: string) => {
+    setState((prev) => ({
+      ...prev,
+      inboxTasks: prev.inboxTasks.filter((t) => t.id !== taskId),
+    }));
+  };
+
+  const handleMoveInboxTask = (taskId: string, targetDate: string, label: string) => {
+    const task = state.inboxTasks.find((t) => t.id === taskId);
+    if (!task) return;
+
+    setState((prev) => {
+      const targetDay = prev.days[targetDate] ?? createEmptyDay();
+      return {
+        ...prev,
+        inboxTasks: prev.inboxTasks.filter((t) => t.id !== taskId),
+        days: {
+          ...prev.days,
+          [targetDate]: {
+            ...targetDay,
+            tasks: [...targetDay.tasks, task],
+          },
+        },
+      };
+    });
+
+    showToast(`Перенесено ${label}`);
+  };
+
+  const handleChangeMood = (mood: number | undefined) => {
+    if (mood) playCheckSound(state.settings.soundEnabled);
+    setState((prev) => {
+      const day = prev.days[selectedDate] ?? createEmptyDay();
+      return {
+        ...prev,
+        days: {
+          ...prev.days,
+          [selectedDate]: {
+            ...day,
+            mood,
+          },
+        },
+      };
+    });
+  };
+
+  const handleChangeNote = (note: string) => {
+    setState((prev) => {
+      const day = prev.days[selectedDate] ?? createEmptyDay();
+      return {
+        ...prev,
+        days: {
+          ...prev.days,
+          [selectedDate]: {
+            ...day,
+            note,
           },
         },
       };
@@ -508,10 +682,12 @@ export function App() {
     const today = getTodayKey();
     setSelectedDate(today);
     setViewAnchorDate(today);
+    setActiveTab('today');
     showToast('Возвращены стартовые примеры');
   };
 
-  const isViewingToday = selectedDate === getTodayKey();
+  const todayKey = getTodayKey();
+  const isViewingToday = selectedDate === todayKey;
 
   return (
     <div className="app-shell">
@@ -526,11 +702,11 @@ export function App() {
       <main className="app-frame">
         <div className="top-bar">
           <div className="top-bar-left">
-            {!isViewingToday && (
+            {activeTab === 'today' && !isViewingToday && (
               <button
                 type="button"
                 className="top-pill"
-                onClick={() => handleSelectDate(getTodayKey())}
+                onClick={() => handleSelectDate(todayKey)}
               >
                 <ChevronLeft size={16} strokeWidth={2.4} />
                 Сегодня
@@ -585,64 +761,132 @@ export function App() {
           </div>
         </div>
 
-        <DayHeader
-          selectedDate={selectedDate}
-          completedCount={completedCount}
-          totalCount={totalCount}
-        />
+        {activeTab === 'today' && (
+          <>
+            <DayHeader
+              selectedDate={selectedDate}
+              completedCount={completedCount}
+              totalCount={totalCount}
+            />
 
-        <CalendarCard
-          selectedDate={selectedDate}
-          viewAnchorDate={viewAnchorDate}
-          mode={calendarMode}
-          onModeChange={setCalendarMode}
-          onSelectDate={handleSelectDate}
-          onShiftAnchor={setViewAnchorDate}
-          getDaySummary={getDaySummary}
-          weeklyGoal={state.settings.weeklyGoal}
-          weeklyGoalDone={weeklyGoalDone}
-        />
+            <CalendarCard
+              selectedDate={selectedDate}
+              viewAnchorDate={viewAnchorDate}
+              mode={calendarMode}
+              onModeChange={setCalendarMode}
+              onSelectDate={handleSelectDate}
+              onShiftAnchor={setViewAnchorDate}
+              getDaySummary={getDaySummary}
+              weeklyGoal={state.settings.weeklyGoal}
+              weeklyGoalDone={weeklyGoalDone}
+            />
 
-        <HabitList
-          habits={state.habits}
-          day={currentDay}
-          selectedDate={selectedDate}
-          activeTimer={state.activeTimer}
-          nowMs={nowMs}
-          onToggleCheck={handleToggleHabitCheck}
-          onToggleTimer={handleToggleTimer}
-          onAddQuickMinutes={handleAddQuickMinutes}
-          onResetTimer={handleResetTimer}
-          onOpenEditor={() => setIsHabitManagerOpen(true)}
-        />
+            <HabitList
+              habits={state.habits}
+              day={currentDay}
+              selectedDate={selectedDate}
+              activeTimer={state.activeTimer}
+              nowMs={nowMs}
+              onToggleCheck={handleToggleHabitCheck}
+              onAdjustCounter={handleAdjustCounter}
+              onToggleSkip={handleToggleSkip}
+              onToggleTimer={handleToggleTimer}
+              onAddQuickMinutes={handleAddQuickMinutes}
+              onResetTimer={handleResetTimer}
+              onOpenEditor={() => setIsHabitManagerOpen(true)}
+            />
 
-        <TaskList
-          selectedDate={selectedDate}
-          tasks={currentDay.tasks}
-          yesterdayUnfinishedCount={yesterdayUnfinishedCount}
-          onToggleTask={handleToggleTask}
-          onDeleteTask={handleDeleteTask}
-          onCarryToTomorrow={handleCarryToTomorrow}
-          onPullFromYesterday={handlePullFromYesterday}
-        />
+            <TaskList
+              selectedDate={selectedDate}
+              tasks={currentDay.tasks}
+              yesterdayUnfinishedCount={yesterdayUnfinishedCount}
+              onToggleTask={handleToggleTask}
+              onDeleteTask={handleDeleteTask}
+              onCarryToTomorrow={handleCarryToTomorrow}
+              onPullFromYesterday={handlePullFromYesterday}
+            />
 
-        <div className="bottom-cta-wrap">
-          <button
-            type="button"
-            className="bottom-cta-btn"
-            onClick={() => setIsAddTaskOpen(true)}
-          >
-            <span className="bottom-cta-plus" aria-hidden="true">
-              <Plus size={16} strokeWidth={2.8} />
-            </span>
-            <span>Задача</span>
-          </button>
+            <MoodCheckIn
+              mood={currentDay.mood}
+              note={currentDay.note}
+              onChangeMood={handleChangeMood}
+              onChangeNote={handleChangeNote}
+            />
+          </>
+        )}
+
+        {activeTab === 'inbox' && (
+          <InboxView
+            tasks={state.inboxTasks}
+            onQuickAdd={(title) => handleAddTask(title, null)}
+            onToggleTask={handleToggleInboxTask}
+            onDeleteTask={handleDeleteInboxTask}
+            onMoveToToday={(id) => handleMoveInboxTask(id, todayKey, 'на сегодня')}
+            onMoveToTomorrow={(id) => handleMoveInboxTask(id, addDays(todayKey, 1), 'на завтра')}
+          />
+        )}
+
+        {activeTab === 'stats' && (
+          <StatsView
+            habits={state.habits}
+            days={state.days}
+            getRunningSecondsFor={getRunningSecondsFor}
+            onJumpToDate={handleJumpToDateFromStats}
+          />
+        )}
+
+        <div className="bottom-dock-wrap">
+          <div className="bottom-dock">
+            <nav className="glass-tabbar" aria-label="Навигация">
+              <button
+                type="button"
+                className={`glass-tab-btn ${activeTab === 'today' ? 'glass-tab-btn--active' : ''}`}
+                onClick={() => setActiveTab('today')}
+                aria-current={activeTab === 'today' ? 'page' : undefined}
+              >
+                <CalendarCheck2 size={19} strokeWidth={2.1} />
+                <span>Сегодня</span>
+              </button>
+
+              <button
+                type="button"
+                className={`glass-tab-btn ${activeTab === 'inbox' ? 'glass-tab-btn--active' : ''}`}
+                onClick={() => setActiveTab('inbox')}
+                aria-current={activeTab === 'inbox' ? 'page' : undefined}
+              >
+                <Inbox size={19} strokeWidth={2.1} />
+                <span>Входящие</span>
+                {openInboxCount > 0 && <span className="tab-badge">{openInboxCount}</span>}
+              </button>
+
+              <button
+                type="button"
+                className={`glass-tab-btn ${activeTab === 'stats' ? 'glass-tab-btn--active' : ''}`}
+                onClick={() => setActiveTab('stats')}
+                aria-current={activeTab === 'stats' ? 'page' : undefined}
+              >
+                <BarChart3 size={19} strokeWidth={2.1} />
+                <span>Статистика</span>
+              </button>
+            </nav>
+
+            <button
+              type="button"
+              className="dock-plus-btn"
+              onClick={() => setIsAddTaskOpen(true)}
+              aria-label="Добавить задачу"
+              title="Новая задача"
+            >
+              <Plus size={26} strokeWidth={2.6} />
+            </button>
+          </div>
         </div>
       </main>
 
       <AddTaskModal
         isOpen={isAddTaskOpen}
         defaultDate={selectedDate}
+        defaultToInbox={activeTab === 'inbox'}
         onClose={() => setIsAddTaskOpen(false)}
         onAddTask={handleAddTask}
       />

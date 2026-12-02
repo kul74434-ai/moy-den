@@ -164,6 +164,26 @@ export function formatTimer(totalSeconds: number): string {
   return `${minutes}:${String(seconds).padStart(2, '0')}`;
 }
 
+export function getDayOfWeekIso(key: string): number {
+  const dt = parseDateKey(key);
+  const d = dt.getDay();
+  return d === 0 ? 7 : d; // 1=Mon .. 7=Sun
+}
+
+export function getLastNDays(endKey: string, count: number): string[] {
+  return Array.from({ length: count }, (_, idx) => addDays(endKey, -(count - 1 - idx)));
+}
+
+export function formatShortDayMonth(key: string): string {
+  const dt = parseDateKey(key);
+  return `${dt.getDate()} ${MONTHS_SHORT[dt.getMonth()]}`;
+}
+
+export function formatMonthShort(key: string): string {
+  const dt = parseDateKey(key);
+  return MONTHS_SHORT[dt.getMonth()];
+}
+
 export function formatRemainingPhrase(remaining: number, total: number): string {
   if (total === 0) {
     return 'Добавь дела — и начнём день';
